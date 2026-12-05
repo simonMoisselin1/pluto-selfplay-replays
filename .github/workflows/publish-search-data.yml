@@ -1,0 +1,54 @@
+name: Publish replay search data
+on:
+  push:
+    branches: [publish/replay-search-20261205]
+    paths: ['publish/replay-search/*.json']
+permissions:
+  contents: write
+concurrency:
+  group: replay-search-data-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish checksum-verified replay archives and search indexes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, tempfile, urllib.parse, urllib.request
+          from pathlib import Path
+          tag = 'replay-search-data-20261205'
+          def gh(*args, **options):
+              return subprocess.run(['gh', *args], check=True, **options)
+          listing = subprocess.run(['gh', 'release', 'view', tag, '--json', 'assets'], capture_output=True, text=True)
+          if listing.returncode:
+              gh('release', 'create', tag, '--target', os.environ['GITHUB_SHA'], '--latest=false',
+                 '--title', 'Brood War replay search data', '--notes',
+                 'Original replay files collected by Simon and Pluto, packaged with SHA-256 filenames for use by Brood War Replay Search.')
+          present = {a['name'] for a in json.loads(listing.stdout)['assets']} if listing.returncode == 0 else set()
+          with tempfile.TemporaryDirectory() as folder:
+              for manifest in sorted(Path('publish/replay-search').glob('*.json')):
+                  for item in json.loads(manifest.read_bytes()):
+                      sha, url, suffix = item['sha256'], item['url'], item.get('suffix', '.zip')
+                      if len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha) or suffix not in ('.zip', '.gz', '.npz'):
+                          raise ValueError('Invalid asset identity')
+                      dest = Path(folder) / (sha + suffix)
+                      if dest.name in present: continue
+                      location = urllib.parse.urlsplit(url)
+                      if location.scheme != 'https' or location.hostname != 's3.us-east-005.backblazeb2.com' or '/public-replay-search/packages/' not in location.path:
+                          raise ValueError('Source outside replay staging area')
+                      with urllib.request.urlopen(url, timeout=120) as response, dest.open('wb') as f:
+                          while chunk := response.read(1024 * 1024): f.write(chunk)
+                      with dest.open('rb') as f:
+                          digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                      if digest != sha: raise ValueError('Asset checksum mismatch')
+                      gh('release', 'upload', tag, str(dest))
+                      present.add(dest.name)
+                      dest.unlink()
+          PY
