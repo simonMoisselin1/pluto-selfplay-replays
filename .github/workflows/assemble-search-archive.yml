@@ -1,0 +1,63 @@
+name: Assemble replay-only archive
+on:
+  push:
+    branches: [publish/replay-search-20261205]
+    paths: ['publish/assemble/*.json']
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: publish/assemble
+      - name: Assemble the checksum-addressed ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, hashlib, json, os, subprocess, tempfile, time, urllib.parse, urllib.request, zipfile
+          from pathlib import Path
+          tag='replay-search-data-20261205'
+          def read(url):
+              parsed=urllib.parse.urlsplit(url)
+              if parsed.scheme!='https' or parsed.hostname!='s3.us-east-005.backblazeb2.com':
+                  raise ValueError('Unexpected replay source')
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(url,timeout=90) as response:return response.read()
+                  except OSError:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          def fetch(entry):
+              sha,url=entry
+              if len(sha)!=64 or any(c not in '0123456789abcdef' for c in sha):raise ValueError('Invalid SHA')
+              data=read(url)
+              if hashlib.sha256(data).hexdigest()!=sha:raise ValueError('Replay SHA mismatch')
+              return sha,data
+          assets=json.loads(subprocess.check_output(['gh','release','view',tag,'--json','assets']))['assets']
+          present={a['name'] for a in assets}
+          with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(6) as pool:
+              root=Path(folder)
+              for descriptor in json.loads(Path('publish/assemble/objects.json').read_bytes()):
+                  receipt=root/('games-'+descriptor['digest']+'.json')
+                  if receipt.name in present:continue
+                  raw=read(descriptor['url'])
+                  if hashlib.sha256(raw).hexdigest()!=descriptor['digest']:raise ValueError('Manifest SHA mismatch')
+                  entries=json.loads(raw)
+                  temp=root/'archive.zip'
+                  rows=[]
+                  with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_STORED) as archive:
+                      for sha,data in pool.map(fetch,entries):
+                          name=sha+'.rep';info=zipfile.ZipInfo(name);archive.writestr(info,data)
+                          rows.append([sha,info.header_offset+30+len(name),len(data)])
+                  with temp.open('rb') as f:digest=hashlib.file_digest(f,'sha256').hexdigest()
+                  pack=root/(digest+'.zip');temp.replace(pack)
+                  if pack.name not in present:subprocess.run(['gh','release','upload',tag,str(pack)],check=True)
+                  receipt.write_text(json.dumps({'pack':digest,'rows':rows},separators=(',',':')))
+                  subprocess.run(['gh','release','upload',tag,str(receipt)],check=True)
+                  present.update((pack.name,receipt.name));pack.unlink();receipt.unlink()
+          PY
