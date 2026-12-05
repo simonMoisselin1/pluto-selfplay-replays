@@ -26,12 +26,16 @@ jobs:
           tag = 'replay-search-data-20261205'
           def gh(*args, **options):
               return subprocess.run(['gh', *args], check=True, **options)
-          listing = subprocess.run(['gh', 'release', 'view', tag, '--json', 'assets'], capture_output=True, text=True)
+          listing = subprocess.run(['gh', 'api', 'repos/'+os.environ['GH_REPO']+'/releases/tags/'+tag], capture_output=True, text=True)
           if listing.returncode:
               gh('release', 'create', tag, '--target', os.environ['GITHUB_SHA'], '--latest=false',
                  '--title', 'Brood War replay search data', '--notes',
                  'Original replay files collected by Simon and Pluto, packaged with SHA-256 filenames for use by Brood War Replay Search.')
-          present = {a['name'] for a in json.loads(listing.stdout)['assets']} if listing.returncode == 0 else set()
+          present=set()
+          if listing.returncode == 0:
+              release_id=json.loads(listing.stdout)['id']
+              names=subprocess.check_output(['gh','api','--paginate','repos/'+os.environ['GH_REPO']+'/releases/'+str(release_id)+'/assets?per_page=100','--jq','.[].name'],text=True)
+              present.update(names.splitlines())
           with tempfile.TemporaryDirectory() as folder:
               for manifest in sorted(Path('publish/replay-search').glob('*.json')):
                   for item in json.loads(manifest.read_bytes()):
